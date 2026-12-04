@@ -308,6 +308,32 @@ long; use `--keep` or `--max-speed` when a stretch of the run is wrong and
 the rest is right, since scaling would spread one bad stretch's error across
 a run that was measured correctly.
 
+### Where the GPS was right until it dropped
+
+A watch that loses its fix partway through falls back on its accelerometer,
+which runs to its own calibration. The GPS stretch is then right and only
+the rest is long, so scaling the whole run would slow kilometres that were
+measured correctly. `--after-fix` keeps the distance as recorded up to the
+last valid fix and scales only what follows it.
+
+    uv run fitpace.py BASE.fit ROUTE.gpx --scale --after-fix -o PACED.fit
+    uv run --extra rebuild fitroute.py PACED.fit ROUTE.gpx --rebuild -o OUT.fit
+
+    route     11.439 km
+    recorded  11.727 km in 54:37, 4:39/km
+    kept      4.472 km in 21:34, 4:49/km, up to the last GPS fix
+    scaled    the other 7.255 km by 0.96028 to 6.967 km
+    paced     1983 records at 4:45/km on average
+
+On that run the fixes sit on the route to within 1% of the odometer all the
+way to 4.47 km, and the accelerometer then read 4% long. A plain `--scale`
+would have charged 2.5% to every kilometre, the GPS ones included. The
+180.0 sentinel a jammed Garmin writes is not a fix, so a receiver that was
+jammed rather than switched off splits where its last real position was.
+Check that the fixes really are on the route before trusting them: a spoofed
+receiver writes valid-looking positions kilometres away, and its odometer is
+wrong for exactly as long.
+
 ### Where the hills are run at the pace of the flat
 
 A watch with no footpod measures distance with its accelerometer, and reads

@@ -1216,6 +1216,91 @@ class Rescale(unittest.TestCase):
             fitpace.rescale(activity(records), 6.0)
 
 
+class RescaleAfterFix(unittest.TestCase):
+    """Only what follows the last GPS fix scaled onto the rest of the route."""
+
+    def ride(
+        self, distances: Sequence[float], fixed: int, jammed: bool = False
+    ) -> bytes:
+        """A run whose first `fixed` records hold a valid fix and the rest none.
+
+        With jammed the rest hold the 180.0 a jammed Garmin writes instead.
+        """
+        points = north(len(distances), 3.0)
+        records = []
+        for index, distance in enumerate(distances):
+            fields = [
+                (5, 'uint32', round(distance * 100)),
+                (73, 'uint32', 3000),
+            ]
+            if index < fixed:
+                lat, lon = points[index]
+                fields += [
+                    (0, 'sint32', semicircles(lat)),
+                    (1, 'sint32', semicircles(lon)),
+                ]
+            elif jammed:
+                fields += [(0, 'sint32', SENTINEL), (1, 'sint32', SENTINEL)]
+            records.append((START + index, fields))
+        return activity(records)
+
+    def test_the_distance_stands_up_to_the_last_fix(self) -> None:
+        out, stats = fitpace.rescale(self.ride([0, 3, 6, 9, 14, 19, 24], 4), 18.0, True)
+        self.assertEqual(stats['split'], 3)
+        self.assertAlmostEqual(stats['ratio'], 0.6)
+        records, _ = fitroute.read_records(out)
+        self.assertEqual([r['distance'] for r in records], [0, 3, 6, 9, 12, 15, 18])
+
+    def test_the_jammed_sentinel_is_no_fix(self) -> None:
+        data = self.ride([0, 3, 6, 9, 14, 19, 24], 4, jammed=True)
+        out, stats = fitpace.rescale(data, 18.0, True)
+        self.assertEqual(stats['split'], 3)
+        records, _ = fitroute.read_records(out)
+        self.assertEqual([r['distance'] for r in records], [0, 3, 6, 9, 12, 15, 18])
+
+    def test_only_the_scaled_speeds_change(self) -> None:
+        out, _ = fitpace.rescale(self.ride([0, 3, 6, 9, 14, 19, 24], 4), 18.0, True)
+        messages, _ = fitpace.read_messages(out)
+        speeds = [f[73][0] for n, f in messages if n == fitshift.RECORD]
+        self.assertEqual(speeds, [3000] * 4 + [1800] * 3)
+
+    def test_the_totals_follow_the_records(self) -> None:
+        out, _ = fitpace.rescale(self.ride([0, 3, 6, 9, 14, 19, 24], 4), 18.0, True)
+        messages, _ = fitpace.read_messages(out)
+        totals = [f[9][0] for n, f in messages if n in (SESSION, LAP)]
+        self.assertEqual(totals, [1800, 1800])
+
+    def test_a_run_with_no_fix_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'no valid GPS fix'):
+            fitpace.rescale(self.ride([0, 3, 6, 9], 0), 6.0, True)
+
+    def test_a_fix_to_the_end_leaves_nothing_to_scale(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'to the end'):
+            fitpace.rescale(self.ride([0, 3, 6, 9], 4), 6.0, True)
+
+    def test_a_route_shorter_than_the_kept_part_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'only'):
+            fitpace.rescale(self.ride([0, 3, 6, 9, 14], 4), 8.0, True)
+
+    def test_the_cli_reports_the_kept_part(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / 'run.fit'
+            base.write_bytes(self.ride([0, 3, 6, 9, 14, 19, 24], 4))
+            gpx = route(Path(folder) / 'route.gpx', north(7, 3.0))
+            code, printed = run(fitpace.main, base, gpx, '--scale', '--after-fix', '-n')
+        self.assertEqual(code, 0, printed)
+        self.assertIn('kept      0.009 km in 0:03', printed)
+        self.assertIn('up to the last GPS fix', printed)
+
+    def test_the_cli_refuses_it_without_scale(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / 'run.fit'
+            base.write_bytes(self.ride([0, 3, 6, 9, 14], 2))
+            gpx = route(Path(folder) / 'route.gpx', north(5, 3.0))
+            with self.assertRaises(SystemExit):
+                run(fitpace.main, base, gpx, '--grade', '--after-fix', '-n')
+
+
 class Grade(unittest.TestCase):
     """The recorded pace as effort, slowed by the route's climbs.
 

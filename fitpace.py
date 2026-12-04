@@ -8,10 +8,12 @@ runner on this day from the good part, and paces the rest by that relation.
 all and replaces only the jumps. Either way the rest of the run is stretched
 so it finishes on the route's length. --scale is for the other shape of
 error: a watch that measured the whole run long, where no stretch of it is
-wrong on its own and every record scales by the same ratio. --grade is for
-a hilly run measured by an accelerometer, which reads a climb as fast as the
-flat: the recorded speed is kept as the effort and the route's slope sets how
-far it carried, and --split pins each lap press to where it was on the route.
+wrong on its own and every record scales by the same ratio; with --after-fix
+the distance stands up to the last GPS fix and only the rest scales. --grade
+is for a hilly run measured by an accelerometer, which reads a climb as fast
+as the flat: the recorded speed is kept as the effort and the route's slope
+sets how far it carried, and --split pins each lap press to where it was on
+the route.
 
 Only record.distance, the record speed fields and the lap and session
 distance and speed totals change, in place. Positions are fitroute.py's job.
@@ -29,7 +31,15 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from fitroute import Point, height, measure, read_elevations, read_route, retime
+from fitroute import (
+    Point,
+    height,
+    measure,
+    read_elevations,
+    read_records,
+    read_route,
+    retime,
+)
 from fitshift import RECORD, crc16, walk
 
 # One data message's fields by number, each (value, offset, size, endian).
@@ -265,12 +275,18 @@ def unjam(data: bytes, limit: float, length: float) -> tuple[bytes, dict[str, An
     return out, stats
 
 
-def rescale(data: bytes, length: float) -> tuple[bytes, dict[str, Any]]:
+def rescale(
+    data: bytes, length: float, after_fix: bool = False
+) -> tuple[bytes, dict[str, Any]]:
     """Return (bytes, stats) with every distance and speed scaled onto length.
 
     For a watch that measured the whole run long: the shape of the pace is
     right everywhere and only its scale is wrong, so every record moves by
     the same ratio rather than one stretch of the run absorbing the error.
+
+    after_fix is for a watch that lost GPS and fell back on its accelerometer:
+    the distance stands as recorded up to the last valid fix, which the GPS
+    measured, and only what follows it is scaled.
     """
     messages, end = read_messages(data)
     records = [
@@ -285,9 +301,28 @@ def rescale(data: bytes, length: float) -> tuple[bytes, dict[str, Any]]:
     recorded = [r[DISTANCE][0] / 100.0 for r in records]
     if recorded[-1] <= 0:
         raise ValueError('the run records no distance to scale')
-    ratio = length / recorded[-1]
 
-    distances = [distance * ratio for distance in recorded]
+    split = -1
+    if after_fix:
+        fixes = [r['stamp'] for r in read_records(data)[0] if r['fix']]
+        if not fixes:
+            raise ValueError('the run has no valid GPS fix to keep the distance up to')
+        split = bisect.bisect_right(times, max(fixes)) - 1
+        if split >= len(records) - 1:
+            raise ValueError(
+                'the GPS kept its fix to the end, so there is no rest to scale'
+            )
+    kept = recorded[split] if split >= 0 else 0.0
+    if length <= kept:
+        raise ValueError(f'the route is only {length:.0f} m long')
+    if recorded[-1] <= kept:
+        raise ValueError('the run records no distance after its last fix to scale')
+    ratio = (length - kept) / (recorded[-1] - kept)
+
+    distances = [
+        distance if index <= split else kept + (distance - kept) * ratio
+        for index, distance in enumerate(recorded)
+    ]
     distances[-1] = length
     speeds = [
         (
@@ -299,17 +334,20 @@ def rescale(data: bytes, length: float) -> tuple[bytes, dict[str, Any]]:
         for r in records
     ]
 
-    out = rewrite(data, messages, end, times, distances, speeds, records, -1)
+    out = rewrite(data, messages, end, times, distances, speeds, records, split)
     elapsed = times[-1] - times[0]
+    rest = times[-1] - times[split] if split >= 0 else elapsed
     stats = {
         'records': len(records),
-        'split': -1,
+        'split': split,
         'recorded': recorded[-1],
         'length': length,
         'ratio': ratio,
         'elapsed': elapsed,
         'was': elapsed / recorded[-1] * 1000,
-        'pace': elapsed / length * 1000,
+        'kept_time': times[split] - times[0] if split >= 0 else 0,
+        'kept_distance': kept,
+        'pace': rest / (length - kept) * 1000,
     }
     return out, stats
 
@@ -605,6 +643,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         'once per press, in order',
     )
     parser.add_argument(
+        '--after-fix',
+        action='store_true',
+        help='with --scale, keep the recorded distance up to the last valid '
+        'GPS fix and scale only the rest',
+    )
+    parser.add_argument(
         '--laps',
         type=int,
         default=1,
@@ -624,6 +668,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error('--max-speed must be positive')
     if args.split and not args.grade:
         parser.error('--split needs --grade')
+    if args.after_fix and not args.scale:
+        parser.error('--after-fix needs --scale')
 
     try:
         # A lap of a loop ends where the next one starts, so the route
@@ -638,7 +684,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             splits = [km * 1000 for km in args.split]
             patched, stats = grade(data, points, elevations * args.laps, splits)
         elif args.scale:
-            patched, stats = rescale(data, length)
+            patched, stats = rescale(data, length, args.after_fix)
         elif args.keep is not None:
             patched, stats = pace(data, args.keep * 1000, length)
         else:
@@ -671,10 +717,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             f'{stats["elapsed"] // 60}:{stats["elapsed"] % 60:02d}, '
             f'{minutes(stats["was"])}'
         )
-        print(
-            f'scaled    every record by {stats["ratio"]:.5f} to '
-            f'{stats["length"] / 1000:.3f} km'
-        )
+        if args.after_fix:
+            kept, kept_time = stats['kept_distance'], stats['kept_time']
+            kept_pace = f', {minutes(kept_time / kept * 1000)}' if kept > 0 else ''
+            print(
+                f'kept      {kept / 1000:.3f} km in '
+                f'{kept_time // 60}:{kept_time % 60:02d}{kept_pace}, '
+                'up to the last GPS fix'
+            )
+            print(
+                f'scaled    the other '
+                f'{(stats["recorded"] - stats["kept_distance"]) / 1000:.3f} km by '
+                f'{stats["ratio"]:.5f} to '
+                f'{(stats["length"] - stats["kept_distance"]) / 1000:.3f} km'
+            )
+        else:
+            print(
+                f'scaled    every record by {stats["ratio"]:.5f} to '
+                f'{stats["length"] / 1000:.3f} km'
+            )
     else:
         kept = (
             f', {minutes(stats["kept_time"] / stats["kept_distance"] * 1000)}'
